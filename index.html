@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Pepper's Ghost 50-Mi Weather Overlay</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      color: #9bc4e8;
+    }
+
+    /* Outer mirror wrapper */
+    #mirrorWrap {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform-origin: center center;
+    }
+
+    /* Rectangular overlay frame matching ~50mi N-S by ~50mi (5mi E / 45mi W) span */
+    #overlayFrame {
+      position: relative;
+      width: 100vw;
+      height: 56.25vw; /* Default 16:9 rectangle */
+      max-height: 100vh;
+      background-color: #000000;
+      overflow: hidden;
+    }
+
+    #overlayFrame.ratio-4-3 {
+      width: 100vw;
+      height: 75vw;
+    }
+
+    #overlayFrame.ratio-wide {
+      width: 100vw;
+      height: 50vw; /* ~1:1 physical distance box (50mi N-S x ~50mi E-W) */
+    }
+
+    #overlayFrame.ratio-full {
+      width: 100vw;
+      height: 100vh;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+    }
+
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+      z-index: 20;
+      font-size: 11px;
+      color: rgba(170, 210, 245, 0.72);
+      transition: opacity 0.35s ease;
+    }
+
+    #controls {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: calc(100% - 24px);
+      max-width: 560px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      background: rgba(10, 16, 24, 0.88);
+      border: 1px solid rgba(130, 180, 230, 0.28);
+      padding: 8px 10px;
+      border-radius: 14px;
+      z-index: 25;
+      transition: opacity 0.35s ease;
+    }
+
+    .ui-hidden {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+
+    button, select {
+      background: #101924;
+      color: #d6ecff;
+      border: 1px solid #2e4d6b;
+      border-radius: 8px;
+      padding: 6px 9px;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <span id="locLabel">Deerfield Beach Center • 50mi N-S × 5mi E / 45mi W</span>
+    <span id="wxReadout">Loading live wind & clouds...</span>
+  </div>
+
+  <div id="mirrorWrap">
+    <div id="overlayFrame" class="ratio-wide">
+      <canvas id="overlayCanvas"></canvas>
+    </div>
+  </div>
+
+  <div id="controls">
+    <select id="ratioSelect" title="Map Box Ratio">
+      <option value="ratio-wide" selected>1:1 Box (50mi × 50mi)</option>
+      <option value="ratio-4-3">4:3 Box</option>
+      <option value="ratio-16-9">16:9 Box</option>
+      <option value="ratio-full">Full Screen</option>
+    </select>
+    <select id="simSelect" title="Weather Override">
+      <option value="live" selected>Live Weather</option>
+      <option value="storm">Sim: Thunderstorm</option>
+      <option value="rain">Sim: Rain Showers</option>
+      <option value="breezy">Sim: Breezy Clouds</option>
+    </select>
+    <button id="flipVBtn">Flip V</button>
+    <button id="flipHBtn">Flip H</button>
+    <button id="boltBtn">Bolt</button>
+    <button id="hideBtn">Hide UI</button>
+  </div>
+
+  <script>
+    // Deerfield Beach, FL (33442) center coordinates
+    const LAT = 26.3186;
+    const LON = -80.0998;
+
+    const canvas = document.getElementById('overlayCanvas');
+    const ctx = canvas.getContext('2d');
+    const frame = document.getElementById('overlayFrame');
+    const mirrorWrap = document.getElementById('mirrorWrap');
+    const wxReadout = document.getElementById('wxReadout');
+    const controls = document.getElementById('controls');
+    const hud = document.getElementById('hud');
+
+    let w = 0, h = 0;
+    let flipV = false;
+    let flipH = false;
+    let simMode = 'live';
+
+    // Live weather state (default fallback until API responds)
+    let liveWindSpeedMph = 10;
+    let liveWindDirDeg = 90; // 0 = North, 90 = East, 180 = South, 270 = West
+    let liveCloudPct = 45;
+    let liveWeatherCode = 1;
+
+    function resizeCanvas() {
+      const rect = frame.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      w = rect.width;
+      h = rect.height;
+      canvas.width = Math.max(1, Math.floor(w * dpr));
+      canvas.height = Math.max(1, Math.floor(h * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    async function fetchLiveWeather() {
+      try {
+        const url = `https://api.open-meteo.com/v1/forecast?latitude=${LAT}&longitude=${LON}&current=cloud_cover,wind_speed_10m,wind_direction_10m,weather_code&wind_speed_unit=mph&timezone=America%2FNew_York`;
+        const res = await fetch(url);
+        const data = await res.json();
+        if (data && data.current) {
+          liveWindSpeedMph = data.current.wind_speed_10m ?? 10;
+          liveWindDirDeg = data.current.wind_direction_10m ?? 90;
+          liveCloudPct = data.current.cloud_cover ?? 40;
+          liveWeatherCode = data.current.weather_code ?? 1;
+          wxReadout.textContent = `${Math.round(liveWindSpeedMph)} mph @ ${Math.round(liveWindDirDeg)}° • ${Math.round(liveCloudPct)}% cloud`;
+        }
+      } catch (err) {
+        wxReadout.textContent = `Fallback: ${liveWindSpeedMph} mph @ ${liveWindDirDeg}°`;
+      }
+    }
+
+    fetchLiveWeather();
+    setInterval(fetchLiveWeather, 10 * 60 * 1000);
+
+    function getActiveState() {
+      if (simMode === 'storm') return { windMph: 22, windDeg: 135, cloudPct: 88, isStorm: true, isRain: true };
+      if (simMode === 'rain') return { windMph: 14, windDeg: 110, cloudPct: 75, isStorm: false, isRain: true };
+      if (simMode === 'breezy') return { windMph: 18, windDeg: 90, cloudPct: 55, isStorm: false, isRain: false };
+
+      const isStorm = [95, 96, 99].includes(liveWeatherCode);
+      const isRain = isStorm || [51, 53, 55, 61, 63, 65, 80, 81, 82].includes(liveWeatherCode);
+      return {
+        windMph: liveWindSpeedMph,
+        windDeg: liveWindDirDeg,
+        cloudPct: liveCloudPct,
+        isStorm,
+        isRain
+      };
+    }
+
+    // Wind vector (meteorological wind_direction_10m is direction wind comes FROM; flow goes opposite)
+    function getWindVector(windMph, windDeg) {
+      const flowDeg = (windDeg + 180) % 360;
+      const rad = (flowDeg * Math.PI) / 180;
+      const speedPx = Math.max(0.25, Math.min(3.5, windMph * 0.08));
+      return {
+        vx: Math.sin(rad) * speedPx,
+        vy: -Math.cos(rad) * speedPx,
+        rad
+      };
+    }
+
+    // Cloud puffs
+    const clouds = Array.from({ length: 14 }, (_, i) => ({
+      x: Math.random() * 1200,
+      y: Math.random() * 1200,
+      r: 45 + (i % 4) * 22,
+      alpha: 0.14 + (i % 3) * 0.06
+    }));
+
+    // Wind streaks
+    const streaks = Array.from({ length: 36 }, () => ({
+      x: Math.random() * 1200,
+      y: Math.random() * 1200,
+      len: 16 + Math.random() * 24,
+      alpha: 0.12 + Math.random() * 0.22
+    }));
+
+    // Raindrops
+    const drops = Array.from({ length: 130 }, () => ({
+      x: Math.random() * 1200,
+      y: Math.random() * 1200,
+      len: 10 + Math.random() * 14
+    }));
+
+    let bolt = null;
+    let boltCooldown = 0;
+
+    function triggerBolt() {
+      const cx = w * (0.25 + Math.random() * 0.5);
+      const cy = h * (0.2 + Math.random() * 0.5);
+      const pts = [{ x: cx, y: cy }];
+      for (let i = 1; i <= 7; i++) {
+        const prev = pts[pts.length - 1];
+        pts.push({
+          x: prev.x + (Math.random() - 0.5) * 34,
+          y: prev.y + (Math.random() - 0.35) * 32
+        });
+      }
+      bolt = { pts, life: 1.0 };
+    }
+
+    function wrapCoord(val, maxVal, pad = 90) {
+      if (val < -pad) return maxVal + pad;
+      if (val > maxVal + pad) return -pad;
+      return val;
+    }
+
+    function loop() {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, w, h);
+
+      const st = getActiveState();
+      const { vx, vy, rad } = getWindVector(st.windMph, st.windDeg);
+      const activeCloudCount = Math.max(3, Math.round((st.cloudPct / 100) * clouds.length));
+
+      // 1. Drifting clouds driven by wind speed & direction
+      for (let i = 0; i < activeCloudCount; i++) {
+        const c = clouds[i];
+        c.x = wrapCoord(c.x + vx, w, c.r + 30);
+        c.y = wrapCoord(c.y + vy, h, c.r + 30);
+
+        const grad = ctx.createRadialGradient(c.x, c.y, c.r * 0.1, c.x, c.y, c.r);
+        const boost = bolt ? bolt.life * 0.25 : 0;
+        grad.addColorStop(0, `rgba(215, 235, 255, ${Math.min(0.65, c.alpha + boost)})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 2. Subtle wind flow streaks showing wind direction
+      for (const s of streaks) {
+        s.x = wrapCoord(s.x + vx * 2.1, w, 40);
+        s.y = wrapCoord(s.y + vy * 2.1, h, 40);
+        ctx.strokeStyle = `rgba(140, 205, 255, ${s.alpha})`;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(s.x - Math.sin(rad) * s.len, s.y + Math.cos(rad) * s.len);
+        ctx.stroke();
+      }
+
+      // 3. Rain streaks when raining/storming
+      if (st.isRain) {
+        for (const d of drops) {
+          d.x = wrapCoord(d.x + vx * 1.5 + 1.2, w, 30);
+          d.y = wrapCoord(d.y + vy * 1.5 + 7.5, h, 30);
+          ctx.strokeStyle = 'rgba(145, 210, 255, 0.35)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(d.x, d.y);
+          ctx.lineTo(d.x + 1.5, d.y + d.len);
+          ctx.stroke();
+        }
+      }
+
+      // 4. Lightning strikes
+      if (st.isStorm) {
+        boltCooldown++;
+        if (boltCooldown > 150 && !bolt && Math.random() < 0.02) {
+          triggerBolt();
+          boltCooldown = 0;
+        }
+      }
+
+      if (bolt) {
+        ctx.save();
+        ctx.shadowColor = '#99d6ff';
+        ctx.shadowBlur = 16;
+        ctx.strokeStyle = `rgba(240, 250, 255, ${bolt.life})`;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        bolt.pts.forEach((pt, idx) => {
+          if (idx === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        });
+        ctx.stroke();
+        ctx.restore();
+
+        bolt.life -= 0.07;
+        if (bolt.life <= 0) bolt = null;
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    loop();
+
+    function applyMirror() {
+      const sx = flipH ? -1 : 1;
+      const sy = flipV ? -1 : 1;
+      mirrorWrap.style.transform = `scale(${sx}, ${sy})`;
+    }
+
+    document.getElementById('ratioSelect').addEventListener('change', (e) => {
+      frame.className = e.target.value;
+      setTimeout(resizeCanvas, 50);
+    });
+
+    document.getElementById('simSelect').addEventListener('change', (e) => {
+      simMode = e.target.value;
+    });
+
+    document.getElementById('flipVBtn').addEventListener('click', () => {
+      flipV = !flipV;
+      applyMirror();
+    });
+
+    document.getElementById('flipHBtn').addEventListener('click', () => {
+      flipH = !flipH;
+      applyMirror();
+    });
+
+    document.getElementById('boltBtn').addEventListener('click', triggerBolt);
+
+    function toggleUI() {
+      controls.classList.toggle('ui-hidden');
+      hud.classList.toggle('ui-hidden');
+    }
+
+    document.getElementById('hideBtn').addEventListener('click', toggleUI);
+    window.addEventListener('keydown', (e) => {
+      if (e.key.toLowerCase() === 'h') toggleUI();
+    });
+  </script>
+</body>
+</html>
